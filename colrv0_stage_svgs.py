@@ -20,7 +20,7 @@ import argparse
 import logging
 import shutil
 import sys
-from multiprocessing import Pool, cpu_count
+from multiprocessing import cpu_count, get_context
 from pathlib import Path
 
 from lxml import etree
@@ -39,6 +39,15 @@ STAGED_SVG = STAGED_ROOT / "svg"
 STAGED_WAVED = STAGED_ROOT / "waved-svg"
 
 log = logging.getLogger(__name__)
+
+_STAGING_POOL_CONTEXT = "spawn"
+_STAGING_POOL_MAX = 8
+
+
+def _staging_process_count() -> int:
+    n = cpu_count() or 1
+    # Path-boolean unions are RAM-heavy; unbounded cpu_count() can fail merges.
+    return max(1, min(n, _STAGING_POOL_MAX))
 
 
 def _dest_for_source(src: Path) -> Path:
@@ -148,11 +157,17 @@ def main(argv=None) -> int:
         )
         for src in paths
     ]
-    num_processes = cpu_count()
-    log.info("Using %d processes for staging.", num_processes)
+    num_processes = _staging_process_count()
+    log.info(
+        "Using %d processes for staging (%s, max %d).",
+        num_processes,
+        _STAGING_POOL_CONTEXT,
+        _STAGING_POOL_MAX,
+    )
     failures = []
     done = 0
-    with Pool(processes=num_processes) as pool:
+    pool_ctx = get_context(_STAGING_POOL_CONTEXT)
+    with pool_ctx.Pool(processes=num_processes) as pool:
         for ok, src, err in pool.imap_unordered(_stage_task, tasks):
             done += 1
             if not ok:

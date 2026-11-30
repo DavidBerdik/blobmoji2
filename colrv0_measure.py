@@ -20,7 +20,7 @@ import argparse
 import hashlib
 import logging
 import sys
-from multiprocessing import Pool, cpu_count
+from multiprocessing import cpu_count, get_context
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -178,8 +178,9 @@ def measure_sources(
     staged_dir_str = str(staged_dir) if staged_dir else None
     tasks = [(str(p), staged_dir_str, snap_grid) for p in paths]
     num_processes = cpu_count()
-    log.info("Using %d processes for measurement.", num_processes)
-    with Pool(processes=num_processes) as pool:
+    log.info("Using %d processes for measurement (spawn).", num_processes)
+    pool_ctx = get_context("spawn")
+    with pool_ctx.Pool(processes=num_processes) as pool:
         for result in pool.imap_unordered(_measure_task, tasks):
             (
                 name,

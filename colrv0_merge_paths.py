@@ -20,6 +20,8 @@ import logging
 import re
 from typing import List, Optional, Sequence, Tuple
 
+from pathops import PathOpsError
+
 from picosvg.svg import SVG
 from picosvg.svg_pathops import intersection as path_intersection
 from picosvg.svg_pathops import path_area
@@ -185,8 +187,8 @@ def _union_shapes(
         merged.opacity = shapes[0].opacity
         merged.fill_rule = "nonzero"
         return [merged]
-    except Exception as e:
-        log.debug("union failed (%s paths): %s", len(shapes), e)
+    except (PathOpsError, ValueError) as e:
+        log.warning("union failed (%s paths): %s", len(shapes), e)
         return list(shapes)
 
 
@@ -314,7 +316,7 @@ def _normalize_shape_for_colrv0(shape: SVGPath) -> SVGPath:
         norm.opacity = shape.opacity
         norm.fill_rule = "nonzero"
         return norm
-    except Exception as e:
+    except (PathOpsError, ValueError) as e:
         log.debug("normalize shape failed: %s", e)
         return shape
 
