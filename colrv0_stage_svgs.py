@@ -20,12 +20,18 @@ import argparse
 import logging
 import shutil
 import sys
+from multiprocessing import Pool, cpu_count
 from pathlib import Path
 
 from lxml import etree
 from picosvg.svg import SVG
 
 from colr_svg_sources import NOTO_SVG_DIR, NOTO_WAVED_FLAG_SVG_DIR, all_colr_svg_paths
+from colrv0_merge_paths import (
+    clip_and_drop_empty,
+    merge_shapes_for_colrv0,
+    rebuild_svg_with_shapes,
+)
 from colrv0_svg_prep import load_and_prepare_svg
 
 STAGED_ROOT = Path("colrv0/staged")
@@ -60,11 +66,6 @@ def stage_one(
             work, encoding="utf-8", xml_declaration=True, pretty_print=False
         )
         svg = SVG.parse(work).topicosvg()
-        from colrv0_merge_paths import (
-            clip_and_drop_empty,
-            merge_shapes_for_colrv0,
-            rebuild_svg_with_shapes,
-        )
 
         shapes = tuple(svg.shapes())
         allow_non_consecutive = non_consecutive and len(shapes) <= 200
@@ -85,6 +86,21 @@ def stage_one(
     finally:
         if work.exists():
             work.unlink()
+
+
+def _stage_task(args):
+    src, dest, non_consecutive, snap_grid, disjoint_same_paint = args
+    try:
+        stage_one(
+            Path(src),
+            Path(dest),
+            non_consecutive=non_consecutive,
+            snap_grid=snap_grid,
+            disjoint_same_paint=disjoint_same_paint,
+        )
+        return (True, str(src), None)
+    except Exception as e:
+        return (False, str(src), str(e))
 
 
 def main(argv=None) -> int:
@@ -114,22 +130,36 @@ def main(argv=None) -> int:
     STAGED_WAVED.mkdir(parents=True)
 
     paths = all_colr_svg_paths()
+    paths = tuple(
+        sorted(
+            paths,
+            key=lambda p: 0
+            if p.parent.resolve() == NOTO_WAVED_FLAG_SVG_DIR.resolve()
+            else 1,
+        )
+    )
+    tasks = [
+        (
+            str(src),
+            str(_dest_for_source(src)),
+            not args.no_non_consecutive_merge,
+            args.snap_grid,
+            args.disjoint_same_paint_merge,
+        )
+        for src in paths
+    ]
+    num_processes = cpu_count()
+    log.info("Using %d processes for staging.", num_processes)
     failures = []
-    for i, src in enumerate(paths):
-        dest = _dest_for_source(src)
-        try:
-            stage_one(
-                src,
-                dest,
-                non_consecutive=not args.no_non_consecutive_merge,
-                snap_grid=args.snap_grid,
-                disjoint_same_paint=args.disjoint_same_paint_merge,
-            )
-        except Exception as e:
-            log.error("Failed %s: %s", src, e)
-            failures.append((src, str(e)))
-        if (i + 1) % 200 == 0:
-            log.info("Staged %d / %d", i + 1, len(paths))
+    done = 0
+    with Pool(processes=num_processes) as pool:
+        for ok, src, err in pool.imap_unordered(_stage_task, tasks):
+            done += 1
+            if not ok:
+                log.error("Failed %s: %s", src, err)
+                failures.append((src, err))
+            if done % 200 == 0:
+                log.info("Staged %d / %d", done, len(paths))
     log.info("Staged %d SVGs to %s", len(paths) - len(failures), STAGED_ROOT)
     if failures:
         for src, err in failures[:20]:

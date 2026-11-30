@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import logging
 import sys
-from collections import Counter
+from multiprocessing import Pool, cpu_count
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -35,6 +36,8 @@ from colrv0_merge_paths import (
 from colrv0_svg_prep import local_name, load_and_prepare_svg
 
 BLOCKER_TAGS = frozenset({"mask", "filter", "text", "tspan", "textPath", "image"})
+
+log = logging.getLogger(__name__)
 
 
 def scan_blockers(path: Path) -> List[str]:
@@ -94,6 +97,71 @@ def process_file_like_stage(
         tmp_path.unlink(missing_ok=True)
 
 
+def _measure_task(args):
+    path_str, staged_dir_str, snap_grid = args
+    path = Path(path_str)
+    staged_dir = Path(staged_dir_str) if staged_dir_str else None
+    text = path.read_text(encoding="utf-8", errors="replace")
+    has_gradient = "linearGradient" in text or "radialGradient" in text
+    file_blockers = scan_blockers(path)
+    is_flag = "waved-svg" in path.as_posix() or path.parent == NOTO_WAVED_FLAG_SVG_DIR
+
+    if staged_dir:
+        if path.parent.name == "waved-svg" or "waved-svg" in path.as_posix():
+            measure_path = staged_dir / "waved-svg" / path.name
+        else:
+            measure_path = staged_dir / "svg" / path.name
+        if not measure_path.is_file():
+            return (
+                path.name,
+                0,
+                0,
+                is_flag,
+                [],
+                file_blockers,
+                has_gradient,
+                f"Missing staged file {measure_path}",
+            )
+        svg = SVG.parse(str(measure_path))
+        raw = count_paths_in_svg(svg)
+        merged = raw
+        hashes = [hashlib.sha256(s.d.encode()).hexdigest() for s in svg.shapes()]
+        return (
+            path.name,
+            raw,
+            merged,
+            is_flag,
+            hashes,
+            file_blockers,
+            has_gradient,
+            None,
+        )
+    try:
+        raw, merged, _, hashes = process_file_like_stage(path, snap_grid=snap_grid)
+    except Exception as e:
+        file_blockers.append(f"picosvg failed on {path.name}: {e}")
+        return (
+            path.name,
+            0,
+            0,
+            False,
+            [],
+            file_blockers,
+            has_gradient,
+            None,
+        )
+    return (
+        path.name,
+        raw,
+        merged,
+        is_flag,
+        hashes,
+        file_blockers,
+        has_gradient,
+        None,
+    )
+
+
 def measure_sources(
     paths: Tuple[Path, ...],
     *,
@@ -107,38 +175,34 @@ def measure_sources(
     blockers: List[str] = []
     gradient_files = 0
 
-    for path in paths:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if "linearGradient" in text or "radialGradient" in text:
-            gradient_files += 1
-        blockers.extend(scan_blockers(path))
-        if staged_dir:
-            if path.parent.name == "waved-svg" or "waved-svg" in path.as_posix():
-                measure_path = staged_dir / "waved-svg" / path.name
-            else:
-                measure_path = staged_dir / "svg" / path.name
-            if not measure_path.is_file():
-                raise FileNotFoundError(f"Missing staged file {measure_path}")
-            svg = SVG.parse(str(measure_path))
-            raw = count_paths_in_svg(svg)
-            merged = raw
-            hashes = [hashlib.sha256(s.d.encode()).hexdigest() for s in svg.shapes()]
-        else:
-            try:
-                raw, merged, _, hashes = process_file_like_stage(
-                    path, snap_grid=snap_grid
-                )
-            except Exception as e:
-                per_glyph.append((path.name, 0, 0, False))
-                blockers.append(f"picosvg failed on {path.name}: {e}")
+    staged_dir_str = str(staged_dir) if staged_dir else None
+    tasks = [(str(p), staged_dir_str, snap_grid) for p in paths]
+    num_processes = cpu_count()
+    log.info("Using %d processes for measurement.", num_processes)
+    with Pool(processes=num_processes) as pool:
+        for result in pool.imap_unordered(_measure_task, tasks):
+            (
+                name,
+                raw,
+                merged,
+                is_flag,
+                hashes,
+                file_blockers,
+                has_gradient,
+                error,
+            ) = result
+            if error:
+                raise FileNotFoundError(error)
+            if has_gradient:
+                gradient_files += 1
+            blockers.extend(file_blockers)
+            if not hashes and any("picosvg failed" in b for b in file_blockers):
+                per_glyph.append((name, 0, 0, False))
                 continue
-        total_raw += raw
-        total_merged += merged
-        all_hashes.extend(hashes)
-        is_flag = "waved-svg" in path.as_posix() or (
-            path.parent == NOTO_WAVED_FLAG_SVG_DIR
-        )
-        per_glyph.append((path.name, raw, merged, is_flag))
+            total_raw += raw
+            total_merged += merged
+            all_hashes.extend(hashes)
+            per_glyph.append((name, raw, merged, is_flag))
 
     unique_outlines = len(set(all_hashes))
     # nanoemoji adds blank glyphs for tag chars etc.; rough upper bound
@@ -195,6 +259,7 @@ def over_limit(stats: Dict) -> bool:
 
 
 def main(argv=None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--staged",
