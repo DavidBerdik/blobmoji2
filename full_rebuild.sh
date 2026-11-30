@@ -48,7 +48,7 @@ python colrv1_postproc.py
 
 # Build the COLRv0 font (staged SVGs + nanoemoji)
 time python colrv0_stage_svgs.py
-python colrv0_measure.py --staged --require-under-limit
+python colrv0_measure.py --staged
 python colrv0_generate_configs.py
 
 (cd colrv0 && rm -rf build/ && time nanoemoji *.toml)
@@ -56,6 +56,7 @@ cp colrv0/build/NotoColorEmoji.ttf fonts/Noto-COLRv0.ttf
 cp colrv0/build/NotoColorEmoji-noflags.ttf fonts/Noto-COLRv0-noflags.ttf
 
 python colrv0_postproc.py
+python colrv0_measure.py --font fonts/Noto-COLRv0.ttf --font fonts/Noto-COLRv0-noflags.ttf --require-under-limit
 
 # Produce emojicompat variants
 # Add support for new sequences per https://github.com/googlefonts/emojicompat#support-new-unicode-sequences

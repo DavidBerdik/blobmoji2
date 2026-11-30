@@ -3,6 +3,8 @@ from pathlib import Path
 import pytest
 import re
 
+from colrv0_measure import colr_v0_layer_record_count
+
 
 NAME_ID_FAMILY = 1
 NAME_ID_UNIQUE_ID = 3
@@ -86,21 +88,17 @@ def name(font, name_id):
 
 def test_colrv0_tables():
     fonts_dir = Path("fonts")
-    colr0 = fonts_dir / "Noto-COLRv0.ttf"
-    if not colr0.is_file():
-        return
-    font = ttLib.TTFont(colr0)
-    assert "COLR" in font
-    assert font["COLR"].version == 0
-    assert "CPAL" in font
-    assert "SVG " not in font
-    colr = font["COLR"]
-    layer_count = getattr(colr, "LayerRecordCount", None)
-    if layer_count is None and hasattr(colr, "table"):
-        layer_count = colr.table.LayerRecordCount
-    if layer_count is not None:
-        assert layer_count <= 65535
-    assert font["maxp"].numGlyphs <= 65535
+    for name in ("Noto-COLRv0.ttf", "Noto-COLRv0-noflags.ttf"):
+        colr0 = fonts_dir / name
+        if not colr0.is_file():
+            continue
+        font = ttLib.TTFont(colr0)
+        assert "COLR" in font
+        assert font["COLR"].version == 0
+        assert "CPAL" in font
+        assert "SVG " not in font
+        assert colr_v0_layer_record_count(font) <= 65535
+        assert font["maxp"].numGlyphs <= 65535
 
 
 def test_flagsonly_name():

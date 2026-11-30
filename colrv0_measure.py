@@ -24,6 +24,7 @@ from multiprocessing import cpu_count, get_context
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from fontTools import ttLib
 from lxml import etree
 from picosvg.svg import SVG
 
@@ -38,6 +39,55 @@ from colrv0_svg_prep import local_name, load_and_prepare_svg
 BLOCKER_TAGS = frozenset({"mask", "filter", "text", "tspan", "textPath", "image"})
 
 log = logging.getLogger(__name__)
+
+
+def colr_v0_layer_record_count(font: ttLib.TTFont) -> int:
+    """COLRv0 layer references across all base glyphs (OpenType layer budget)."""
+    if "COLR" not in font:
+        raise ValueError("Font has no COLR table")
+    colr = font["COLR"]
+    if colr.version != 0:
+        raise ValueError(f"Expected COLR version 0, got {colr.version}")
+    n = getattr(colr, "LayerRecordCount", None)
+    if n is not None:
+        return int(n)
+    table = getattr(colr, "table", None)
+    if table is not None:
+        n = getattr(table, "LayerRecordCount", None)
+        if n is not None:
+            return int(n)
+    color_layers = getattr(colr, "ColorLayers", None)
+    if color_layers is not None:
+        return sum(len(v) for v in color_layers.values())
+    raise ValueError("Cannot determine COLRv0 layer record count")
+
+
+def measure_colr_font(path: Path) -> Dict[str, int]:
+    font = ttLib.TTFont(path)
+    if "COLR" not in font or "maxp" not in font:
+        raise ValueError(f"{path}: missing COLR or maxp table")
+    return {
+        "layer_records": colr_v0_layer_record_count(font),
+        "num_glyphs": font["maxp"].numGlyphs,
+        "base_glyphs": len(font["COLR"].ColorLayers),
+    }
+
+
+def print_font_report(path: Path, stats: Dict[str, int]) -> None:
+    print(f"COLRv0 font report: {path}")
+    print(
+        f"  COLR layer records (sum of per-glyph layers): "
+        f"{stats['layer_records']} / {COLRV0_LIMIT}"
+    )
+    print(f"  maxp.numGlyphs: {stats['num_glyphs']} / {COLRV0_LIMIT}")
+    print(f"  COLR base glyphs: {stats['base_glyphs']}")
+
+
+def font_over_limit(stats: Dict[str, int]) -> bool:
+    return (
+        stats["layer_records"] > COLRV0_LIMIT
+        or stats["num_glyphs"] > COLRV0_LIMIT
+    )
 
 
 def scan_blockers(path: Path) -> List[str]:
@@ -231,6 +281,10 @@ def print_report(stats: Dict) -> None:
         f"  Unique outline hashes (estimate): {stats['unique_outline_hashes']} "
         f"(glyph estimate ~{stats['estimated_glyph_ids']} / {COLRV0_LIMIT})"
     )
+    print(
+        "  Note: staged path sums are an upper bound; OpenType COLRv0 limit "
+        "applies to compiled COLR layer records after nanoemoji."
+    )
     if stats["blockers"]:
         print(f"  Blockers / errors: {len(stats['blockers'])}")
         for line in stats["blockers"][:30]:
@@ -253,10 +307,8 @@ def print_report(stats: Dict) -> None:
 
 
 def over_limit(stats: Dict) -> bool:
-    return (
-        stats["total_merged_layers"] > COLRV0_LIMIT
-        or stats["estimated_glyph_ids"] > COLRV0_LIMIT
-    )
+    """SVG budget gate: only glyph-ID estimate (not staged path sum)."""
+    return stats["estimated_glyph_ids"] > COLRV0_LIMIT
 
 
 def main(argv=None) -> int:
@@ -268,12 +320,43 @@ def main(argv=None) -> int:
         help="Measure colrv0/staged SVGs instead of re-running prep in memory",
     )
     parser.add_argument(
+        "--font",
+        action="append",
+        type=Path,
+        dest="fonts",
+        metavar="PATH",
+        help="Inspect compiled COLRv0 TTF (repeatable)",
+    )
+    parser.add_argument(
         "--require-under-limit",
         action="store_true",
-        help="Exit with code 1 if merged layer or glyph estimates exceed 65535",
+        help="Exit 1 if limits exceeded (--font: COLR layers and maxp; "
+        "else SVG glyph estimate only)",
     )
     parser.add_argument("--snap-grid", type=float, default=None)
     args = parser.parse_args(argv)
+
+    if args.fonts:
+        exit_code = 0
+        for font_path in args.fonts:
+            if not font_path.is_file():
+                print(f"ERROR: font not found: {font_path}", file=sys.stderr)
+                exit_code = 1
+                continue
+            try:
+                stats = measure_colr_font(font_path)
+            except ValueError as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                exit_code = 1
+                continue
+            print_font_report(font_path, stats)
+            if args.require_under_limit and font_over_limit(stats):
+                print(
+                    f"ERROR: COLRv0 limits exceeded in {font_path.name}.",
+                    file=sys.stderr,
+                )
+                exit_code = 1
+        return exit_code
 
     paths = all_colr_svg_paths()
     staged = Path("colrv0/staged") if args.staged else None
@@ -281,8 +364,8 @@ def main(argv=None) -> int:
     print_report(stats)
     if args.require_under_limit and over_limit(stats):
         print(
-            "ERROR: COLRv0 limits exceeded. Adjust merging (e.g. --snap-grid) "
-            "or fix blockers; not building font."
+            "ERROR: COLRv0 SVG glyph estimate exceeds 65535. "
+            "Adjust merging or fix blockers."
         )
         return 1
     return 0
