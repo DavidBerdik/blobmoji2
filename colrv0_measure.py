@@ -227,8 +227,8 @@ def measure_sources(
 
     staged_dir_str = str(staged_dir) if staged_dir else None
     tasks = [(str(p), staged_dir_str, snap_grid) for p in paths]
-    num_processes = cpu_count()
-    log.info("Using %d processes for measurement (spawn).", num_processes)
+    num_processes = min(cpu_count() or 1, 8)
+    log.info("Using %d processes for measurement (spawn, max 8).", num_processes)
     pool_ctx = get_context("spawn")
     with pool_ctx.Pool(processes=num_processes) as pool:
         for result in pool.imap_unordered(_measure_task, tasks):
@@ -282,8 +282,8 @@ def print_report(stats: Dict) -> None:
         f"(glyph estimate ~{stats['estimated_glyph_ids']} / {COLRV0_LIMIT})"
     )
     print(
-        "  Note: staged path sums are an upper bound; OpenType COLRv0 limit "
-        "applies to compiled COLR layer records after nanoemoji."
+        "  Note: staged merged path sum approximates nanoemoji COLR "
+        "LayerRecordCount (outline reuse does not reduce layer records)."
     )
     if stats["blockers"]:
         print(f"  Blockers / errors: {len(stats['blockers'])}")
@@ -307,8 +307,11 @@ def print_report(stats: Dict) -> None:
 
 
 def over_limit(stats: Dict) -> bool:
-    """SVG budget gate: only glyph-ID estimate (not staged path sum)."""
-    return stats["estimated_glyph_ids"] > COLRV0_LIMIT
+    """SVG budget gate: merged path sum and glyph-ID estimate."""
+    return (
+        stats["total_merged_layers"] > COLRV0_LIMIT
+        or stats["estimated_glyph_ids"] > COLRV0_LIMIT
+    )
 
 
 def main(argv=None) -> int:
@@ -331,7 +334,7 @@ def main(argv=None) -> int:
         "--require-under-limit",
         action="store_true",
         help="Exit 1 if limits exceeded (--font: COLR layers and maxp; "
-        "else SVG glyph estimate only)",
+        "else staged merged path sum and glyph estimate)",
     )
     parser.add_argument("--snap-grid", type=float, default=None)
     args = parser.parse_args(argv)
@@ -363,9 +366,18 @@ def main(argv=None) -> int:
     stats = measure_sources(paths, staged_dir=staged, snap_grid=args.snap_grid)
     print_report(stats)
     if args.require_under_limit and over_limit(stats):
+        over_layers = stats["total_merged_layers"] > COLRV0_LIMIT
+        over_glyphs = stats["estimated_glyph_ids"] > COLRV0_LIMIT
+        detail = []
+        if over_layers:
+            detail.append(f"merged path sum {stats['total_merged_layers']}")
+        if over_glyphs:
+            detail.append(f"glyph estimate {stats['estimated_glyph_ids']}")
         print(
-            "ERROR: COLRv0 SVG glyph estimate exceeds 65535. "
-            "Adjust merging or fix blockers."
+            "ERROR: COLRv0 limits exceeded ({}) before nanoemoji. "
+            "Adjust merging (e.g. fix flag staging) or fix blockers.".format(
+                ", ".join(detail)
+            )
         )
         return 1
     return 0

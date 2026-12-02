@@ -20,7 +20,7 @@ import argparse
 import logging
 import shutil
 import sys
-from multiprocessing import cpu_count, get_context
+from multiprocessing import get_context
 from pathlib import Path
 
 from lxml import etree
@@ -41,13 +41,14 @@ STAGED_WAVED = STAGED_ROOT / "waved-svg"
 log = logging.getLogger(__name__)
 
 _STAGING_POOL_CONTEXT = "spawn"
-_STAGING_POOL_MAX = 8
+# Parallel PathOps unions can fail under memory pressure and inflate layer counts.
+_DEFAULT_EMOJI_JOBS = 1
 
 
-def _staging_process_count() -> int:
-    n = cpu_count() or 1
-    # Path-boolean unions are RAM-heavy; unbounded cpu_count() can fail merges.
-    return max(1, min(n, _STAGING_POOL_MAX))
+def _staging_process_count(jobs: int | None) -> int:
+    if jobs is not None:
+        return max(1, jobs)
+    return _DEFAULT_EMOJI_JOBS
 
 
 def _dest_for_source(src: Path) -> Path:
@@ -77,7 +78,8 @@ def stage_one(
         svg = SVG.parse(work).topicosvg()
 
         shapes = tuple(svg.shapes())
-        allow_non_consecutive = non_consecutive and len(shapes) <= 200
+        # Skipping non-consecutive merge on very large glyphs regresses layer count.
+        allow_non_consecutive = non_consecutive and len(shapes) <= 600
         is_waved_flag = dest.parent.name == "waved-svg"
         merged_shapes = merge_shapes_for_colrv0(
             shapes,
@@ -131,6 +133,13 @@ def main(argv=None) -> int:
         action="store_true",
         help="Also cluster and union non-overlapping same-paint paths (slow on flags)",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Parallel workers for emoji staging only (default 1; flags always serial)",
+    )
     args = parser.parse_args(argv)
 
     if STAGED_ROOT.exists():
@@ -138,44 +147,69 @@ def main(argv=None) -> int:
     STAGED_SVG.mkdir(parents=True)
     STAGED_WAVED.mkdir(parents=True)
 
-    paths = all_colr_svg_paths()
-    paths = tuple(
-        sorted(
-            paths,
-            key=lambda p: 0
-            if p.parent.resolve() == NOTO_WAVED_FLAG_SVG_DIR.resolve()
-            else 1,
-        )
+    all_paths = all_colr_svg_paths()
+    flag_paths = tuple(
+        p
+        for p in all_paths
+        if p.parent.resolve() == NOTO_WAVED_FLAG_SVG_DIR.resolve()
     )
-    tasks = [
+    emoji_paths = tuple(
+        p for p in all_paths if p.parent.resolve() == NOTO_SVG_DIR.resolve()
+    )
+    failures = []
+    non_consecutive = not args.no_non_consecutive_merge
+    snap_grid = args.snap_grid
+    disjoint_same_paint = args.disjoint_same_paint_merge
+
+    log.info("Staging %d waved flags serially (PathOps unions are RAM-heavy).", len(flag_paths))
+    for i, src in enumerate(flag_paths):
+        dest = _dest_for_source(src)
+        try:
+            stage_one(
+                src,
+                dest,
+                non_consecutive=non_consecutive,
+                snap_grid=snap_grid,
+                disjoint_same_paint=disjoint_same_paint,
+            )
+        except Exception as e:
+            log.error("Failed %s: %s", src, e)
+            failures.append((str(src), str(e)))
+        if (i + 1) % 50 == 0:
+            log.info("Staged flags %d / %d", i + 1, len(flag_paths))
+
+    emoji_tasks = [
         (
             str(src),
             str(_dest_for_source(src)),
-            not args.no_non_consecutive_merge,
-            args.snap_grid,
-            args.disjoint_same_paint_merge,
+            non_consecutive,
+            snap_grid,
+            disjoint_same_paint,
         )
-        for src in paths
+        for src in emoji_paths
     ]
-    num_processes = _staging_process_count()
+    num_processes = _staging_process_count(args.jobs)
     log.info(
-        "Using %d processes for staging (%s, max %d).",
+        "Staging %d emoji SVGs with %d processes (%s).",
+        len(emoji_paths),
         num_processes,
         _STAGING_POOL_CONTEXT,
-        _STAGING_POOL_MAX,
     )
-    failures = []
     done = 0
     pool_ctx = get_context(_STAGING_POOL_CONTEXT)
     with pool_ctx.Pool(processes=num_processes) as pool:
-        for ok, src, err in pool.imap_unordered(_stage_task, tasks):
+        for ok, src, err in pool.imap_unordered(_stage_task, emoji_tasks):
             done += 1
             if not ok:
                 log.error("Failed %s: %s", src, err)
                 failures.append((src, err))
             if done % 200 == 0:
-                log.info("Staged %d / %d", done, len(paths))
-    log.info("Staged %d SVGs to %s", len(paths) - len(failures), STAGED_ROOT)
+                log.info("Staged emoji %d / %d", done, len(emoji_paths))
+    log.info(
+        "Staged %d SVGs to %s",
+        len(all_paths) - len(failures),
+        STAGED_ROOT,
+    )
     if failures:
         for src, err in failures[:20]:
             log.error("  %s: %s", src, err)

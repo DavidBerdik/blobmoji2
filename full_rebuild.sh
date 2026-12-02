@@ -47,8 +47,8 @@ cp colrv1/build/NotoColorEmoji-noflags.ttf fonts/Noto-COLRv1-noflags.ttf
 python colrv1_postproc.py
 
 # Build the COLRv0 font (staged SVGs + nanoemoji)
-time python colrv0_stage_svgs.py
-python colrv0_measure.py --staged
+time python colrv0_stage_svgs.py --disjoint-same-paint-merge
+python colrv0_measure.py --staged --require-under-limit
 python colrv0_generate_configs.py
 
 (cd colrv0 && rm -rf build/ && time nanoemoji *.toml)

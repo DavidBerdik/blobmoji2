@@ -50,8 +50,8 @@ $ ./full_rebuild.sh
 
 COLRv0 is built after CBDT and COLRv1 inside `full_rebuild.sh`:
 
-1. `colrv0_stage_svgs.py` — copies SVGs into `colrv0/staged/`, flattens gradients to solids, runs picosvg, merges same-color paths to reduce layer count. Waved region flags additionally union all paths per solid paint (preserving paint-stack order). Staging uses a spawn multiprocessing pool capped at 8 workers.
-2. `colrv0_measure.py --staged` — reports staged SVG path counts (upper bound; can exceed 65535 before nanoemoji). After `colrv0_postproc.py`, `colrv0_measure.py --font … --require-under-limit` checks the compiled COLR table against OpenType’s 65535 layer/glyph limit.
+1. `colrv0_stage_svgs.py` — copies SVGs into `colrv0/staged/`, flattens gradients to solids, runs picosvg, merges same-color paths to reduce layer count. Waved region flags additionally union all paths per solid paint (preserving paint-stack order). Flags are staged **serially**; emoji default to **1** worker (`--jobs N` to speed up only after `colrv0_measure.py --staged` passes). `full_rebuild.sh` also passes `--disjoint-same-paint-merge` (emoji only) so the staged layer sum stays under 65535 with pinned `picosvg` / `skia-pathops`.
+2. `colrv0_measure.py --staged --require-under-limit` — aborts if the staged merged path sum (≈ COLR LayerRecord count) or glyph-ID estimate exceeds 65535. After `colrv0_postproc.py`, `colrv0_measure.py --font … --require-under-limit` checks the compiled COLR table again.
 3. `colrv0_generate_configs.py` + `nanoemoji` with `glyf_colr_0`.
 4. `colrv0_postproc.py` — same cmap/GSUB fixes as COLRv1, but **without** COLRv1 flag soft-light.
 
