@@ -56,3 +56,16 @@ COLRv0 is built after CBDT and COLRv1 inside `full_rebuild.sh`:
 4. `colrv0_postproc.py` — same cmap/GSUB fixes as COLRv1, but **without** COLRv1 flag soft-light.
 
 Optional: `python colrv0_stage_svgs.py --snap-grid 0.25` if measurement reports you are still over the limit (near-lossless coordinate snapping).
+
+## Visual COLR comparison
+
+After building COLRv0 and COLRv1 fonts, generate a side-by-side comparison page and serve it over HTTP (browsers block local `file://` font loading):
+
+```bash
+python generate_colr_compare_html.py
+python -m http.server 8000
+```
+
+Open `http://localhost:8000/tests/colr_compare.html` in Chrome or Edge. Use **Unexpected only** and **Overlay (difference)** to scan for unintended shape or color mismatches. Rows tagged **gradient** or **flag fx** document expected COLRv0 flattening and COLRv1 flag soft-light differences.
+
+The generated HTML is listed in `.gitignore`; re-run the generator after font rebuilds.

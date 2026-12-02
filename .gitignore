@@ -8,3 +8,4 @@ png/
 colrv0/staged/
 colrv0/build/
 colrv0/*.toml
+tests/colr_compare.html
