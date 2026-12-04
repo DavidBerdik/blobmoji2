@@ -1,0 +1,5 @@
+venv/
+**/__pycache__/
+colrv0/staged/
+colrv0/build/
+colrv1/build/
