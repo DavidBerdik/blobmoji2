@@ -18,10 +18,9 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from multiprocessing import cpu_count, get_context
 from pathlib import Path
 
 from lxml import etree
@@ -29,6 +28,7 @@ from picosvg.svg import SVG
 
 from colr_svg_sources import NOTO_SVG_DIR, NOTO_WAVED_FLAG_SVG_DIR, all_colr_svg_paths
 from colrv0_merge_paths import (
+    _STRICT_UNIONS,
     clip_and_drop_empty,
     merge_shapes_for_colrv0,
     rebuild_svg_with_shapes,
@@ -41,18 +41,16 @@ STAGED_WAVED = STAGED_ROOT / "waved-svg"
 
 log = logging.getLogger(__name__)
 
+_STAGING_POOL_CONTEXT = "spawn"
+_STAGING_POOL_MAX = 8
 # Parallel PathOps unions can fail under memory pressure and inflate layer counts.
 
 
-def _logical_cpu_count() -> int:
-    n = os.cpu_count()
-    return n if n and n > 0 else 1
-
-
-def _staging_thread_count(jobs: int | None) -> int:
+def _staging_process_count(jobs: int | None) -> int:
     if jobs is not None:
         return max(1, jobs)
-    return _logical_cpu_count()
+    n = cpu_count() or 1
+    return max(1, min(n, _STAGING_POOL_MAX))
 
 
 def _dest_for_source(src: Path) -> Path:
@@ -105,6 +103,7 @@ def stage_one(
 
 def _stage_task(args):
     src, dest, non_consecutive, snap_grid, disjoint_same_paint = args
+    _STRICT_UNIONS.set(True)
     try:
         stage_one(
             Path(src),
@@ -113,9 +112,9 @@ def _stage_task(args):
             snap_grid=snap_grid,
             disjoint_same_paint=disjoint_same_paint,
         )
-        return (True, str(src), None)
+        return ("ok", str(src), str(dest), None)
     except Exception as e:
-        return (False, str(src), str(e))
+        return ("retry", str(src), str(dest), str(e))
 
 
 def main(argv=None) -> int:
@@ -142,7 +141,10 @@ def main(argv=None) -> int:
         type=int,
         default=None,
         metavar="N",
-        help="Number of staging threads (default: logical CPU count)",
+        help=(
+            "Parallel workers for emoji staging only "
+            f"(default min(logical CPUs, {_STAGING_POOL_MAX}); flags always serial)"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -152,11 +154,40 @@ def main(argv=None) -> int:
     STAGED_WAVED.mkdir(parents=True)
 
     all_paths = all_colr_svg_paths()
+    flag_paths = tuple(
+        p
+        for p in all_paths
+        if p.parent.resolve() == NOTO_WAVED_FLAG_SVG_DIR.resolve()
+    )
+    emoji_paths = tuple(
+        p for p in all_paths if p.parent.resolve() == NOTO_SVG_DIR.resolve()
+    )
+    failures: list[tuple[str, str]] = []
     non_consecutive = not args.no_non_consecutive_merge
     snap_grid = args.snap_grid
     disjoint_same_paint = args.disjoint_same_paint_merge
 
-    tasks = [
+    log.info(
+        "Staging %d waved flags serially (PathOps unions are RAM-heavy).",
+        len(flag_paths),
+    )
+    for i, src in enumerate(flag_paths):
+        dest = _dest_for_source(src)
+        try:
+            stage_one(
+                src,
+                dest,
+                non_consecutive=non_consecutive,
+                snap_grid=snap_grid,
+                disjoint_same_paint=disjoint_same_paint,
+            )
+        except Exception as e:
+            log.error("Failed %s: %s", src, e)
+            failures.append((str(src), str(e)))
+        if (i + 1) % 50 == 0:
+            log.info("Staged flags %d / %d", i + 1, len(flag_paths))
+
+    emoji_tasks = [
         (
             str(src),
             str(_dest_for_source(src)),
@@ -164,23 +195,48 @@ def main(argv=None) -> int:
             snap_grid,
             disjoint_same_paint,
         )
-        for src in all_paths
+        for src in emoji_paths
     ]
-    num_threads = _staging_thread_count(args.jobs)
-    log.info("Staging %d SVGs with %d threads.", len(tasks), num_threads)
-
-    failures = []
+    num_processes = _staging_process_count(args.jobs)
+    log.info(
+        "Staging %d emoji SVGs with %d processes (%s, max %d).",
+        len(emoji_paths),
+        num_processes,
+        _STAGING_POOL_CONTEXT,
+        _STAGING_POOL_MAX,
+    )
+    retry_list: list[tuple[str, str, str]] = []
     done = 0
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        futures = [executor.submit(_stage_task, task) for task in tasks]
-        for fut in as_completed(futures):
-            ok, src, err = fut.result()
+    pool_ctx = get_context(_STAGING_POOL_CONTEXT)
+    with pool_ctx.Pool(processes=num_processes) as pool:
+        for status, src, dest, err in pool.imap_unordered(_stage_task, emoji_tasks):
             done += 1
-            if not ok:
-                log.error("Failed %s: %s", src, err)
-                failures.append((src, err))
-            if done % 200 == 0 or done == len(tasks):
-                log.info("Staged %d / %d", done, len(tasks))
+            if status == "ok":
+                pass
+            else:
+                log.warning("Worker failed %s: %s", src, err)
+                retry_list.append((src, dest, err or "unknown error"))
+            if done % 200 == 0:
+                log.info("Staged emoji %d / %d", done, len(emoji_paths))
+
+    for src, dest, worker_err in retry_list:
+        log.info(
+            "Retrying %s in main process after worker failure: %s",
+            src,
+            worker_err,
+        )
+        try:
+            stage_one(
+                Path(src),
+                Path(dest),
+                non_consecutive=non_consecutive,
+                snap_grid=snap_grid,
+                disjoint_same_paint=disjoint_same_paint,
+            )
+        except Exception as e:
+            log.error("Failed %s: %s", src, e)
+            failures.append((src, str(e)))
+
     log.info(
         "Staged %d SVGs to %s",
         len(all_paths) - len(failures),

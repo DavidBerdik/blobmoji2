@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 from typing import List, Optional, Sequence, Tuple
@@ -30,6 +31,11 @@ from picosvg.svg_pathops import union as path_union
 from picosvg.svg_types import SVGPath
 
 log = logging.getLogger(__name__)
+
+# When True (staging worker processes), PathOps union failures propagate for serial retry.
+_STRICT_UNIONS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_STRICT_UNIONS", default=False
+)
 
 XLINK_HREF_RE = re.compile(r"url\(#([^)]+)\)")
 
@@ -188,6 +194,8 @@ def _union_shapes(
         merged.fill_rule = "nonzero"
         return [merged]
     except (PathOpsError, ValueError) as e:
+        if _STRICT_UNIONS.get():
+            raise
         log.warning("union failed (%s paths): %s", len(shapes), e)
         return list(shapes)
 
